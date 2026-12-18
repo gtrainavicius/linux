@@ -28,7 +28,7 @@
 #include <linux/spi/spi.h>
 #include <linux/interrupt.h>
 #include <linux/kfifo.h>
-#include <linux/jiffies.h>
+#include <linux/ktime.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -409,18 +409,15 @@ static struct spi_device *pisnd_spi_find_device(void)
 static void pisnd_work_handler(struct work_struct *work)
 {
 	enum { TRANSFER_SIZE = 4 };
-	enum { PISOUND_OUTPUT_BUFFER_SIZE_MILLIBYTES = 127 * 1000 };
-	enum { MIDI_MILLIBYTES_PER_JIFFIE = (3125 * 1000) / HZ };
-	int out_buffer_used_millibytes = 0;
-	unsigned long now;
+	enum { MIDI_BYTE_NS = 320008, MIDI_WINDOW = 32 };
+	u64 busy_until = 0, now;
+	unsigned int queued;
 	uint8_t val;
 	uint8_t txbuf[TRANSFER_SIZE];
 	uint8_t rxbuf[TRANSFER_SIZE];
 	uint8_t midibuf[TRANSFER_SIZE];
 	int i, n;
 	bool had_data;
-
-	unsigned long last_transfer_at = jiffies;
 
 	if (work == &pisnd_work_process) {
 		if (pisnd_spi_device == NULL)
@@ -450,12 +447,9 @@ static void pisnd_work_handler(struct work_struct *work)
 
 			had_data = false;
 			memset(txbuf, 0, sizeof(txbuf));
-			for (i = 0; i < sizeof(txbuf) &&
-				((out_buffer_used_millibytes+1000 <
-				PISOUND_OUTPUT_BUFFER_SIZE_MILLIBYTES) ||
-				g_ledFlashDurationChanged);
-				i += 2) {
-
+			now = ktime_get_ns();
+			queued = 0;
+			for (i = 0; i < sizeof(txbuf); i += 2) {
 				val = 0;
 
 				if (g_ledFlashDurationChanged) {
@@ -463,28 +457,21 @@ static void pisnd_work_handler(struct work_struct *work)
 					txbuf[i+1] = g_ledFlashDuration;
 					g_ledFlashDuration = 0;
 					g_ledFlashDurationChanged = false;
+				} else if (busy_until + (queued + 1) * MIDI_BYTE_NS >
+					   now + MIDI_WINDOW * MIDI_BYTE_NS) {
+					break;
 				} else if (kfifo_get(&spi_fifo_out, &val)) {
 					txbuf[i+0] = 0x0f;
 					txbuf[i+1] = val;
-					out_buffer_used_millibytes += 1000;
+					queued++;
 				}
 			}
 
 			spi_transfer(txbuf, rxbuf, sizeof(txbuf));
-			/* Estimate the Pisound's MIDI output buffer usage, so
-			 * that we don't overflow it. Space in the buffer should
-			 * be becoming available at the UART MIDI byte transfer
-			 * rate.
-			 */
-			now = jiffies;
-			if (now != last_transfer_at) {
-				out_buffer_used_millibytes -=
-					(now - last_transfer_at) *
-					MIDI_MILLIBYTES_PER_JIFFIE;
-				if (out_buffer_used_millibytes < 0)
-					out_buffer_used_millibytes = 0;
-				last_transfer_at = now;
-			}
+			now = ktime_get_ns();
+			if (queued)
+				busy_until = max(now, busy_until) +
+					     queued * MIDI_BYTE_NS;
 
 			for (i = 0; i < sizeof(rxbuf); i += 2) {
 				if (rxbuf[i]) {
@@ -499,7 +486,7 @@ static void pisnd_work_handler(struct work_struct *work)
 			|| !kfifo_is_empty(&spi_fifo_out)
 			|| pisnd_spi_has_more()
 			|| g_ledFlashDurationChanged
-			|| out_buffer_used_millibytes != 0
+			|| now < busy_until
 			);
 
 		if (!kfifo_is_empty(&spi_fifo_in) && g_recvCallback)
