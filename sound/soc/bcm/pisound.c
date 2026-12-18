@@ -476,12 +476,12 @@ static void pisnd_work_handler(struct work_struct *work)
 			for (i = 0; i < sizeof(rxbuf); i += 2) {
 				if (rxbuf[i]) {
 					kfifo_put(&spi_fifo_in, rxbuf[i+1]);
-					if (kfifo_len(&spi_fifo_in) > 16 &&
-						g_recvCallback)
-						g_recvCallback(g_recvData);
 					had_data = true;
 				}
 			}
+			/* Deliver input without waiting for output to drain. */
+			if (had_data && g_recvCallback)
+				g_recvCallback(g_recvData);
 		} while (had_data
 			|| !kfifo_is_empty(&spi_fifo_out)
 			|| pisnd_spi_has_more()
